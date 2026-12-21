@@ -2,35 +2,30 @@
 
 Cross-platform Rust BLE GATT client with a single unified API across desktop, mobile (`btleplug`), and browser (`Web Bluetooth` via WASM), plus a native nearby BLE scanner.
 
-See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) for detailed design decisions, lifecycle contracts, and platform behavior differences.
+See [the architecture guide](https://github.com/ChyuWei/blekit/blob/main/docs/ARCHITECTURE.md) for detailed design decisions, lifecycle contracts, and platform behavior differences.
 
-## Usage
+## Getting started
+
+Requires Rust 1.89 or later. Native applications need a Tokio runtime with time enabled.
+
+```sh
+cargo add blekit --git https://github.com/ChyuWei/blekit
+```
+
+The following example reads the standard Battery Level characteristic from a device advertising the Battery Service. In a browser, call `battery_level` from a user gesture.
 
 ```rust
-use blekit::{BleDevice, DeviceFilter, WriteMode, uuid16};
+use blekit::{BleDevice, DeviceFilter, uuid16};
 
-pub async fn run() -> blekit::Result<()> {
-    let service = uuid16(0x00FF);
-    let notify_char = uuid16(0xFF01);
-    let write_char = uuid16(0xFF02);
-
-    let filter = DeviceFilter::new()
-        .with_name("Keep S3")
-        .with_optional_service(service);
-
+pub async fn battery_level() -> blekit::Result<Option<u8>> {
+    let service = uuid16(0x180f);
+    let filter = DeviceFilter::new().with_service(service);
     let mut device = BleDevice::request(filter).await?;
     device.connect().await?;
 
-    let mut notifications = device.take_notifications()?;
-    device.subscribe(service, notify_char).await?;
-    device
-        .write(service, write_char, &[0x01, 0x53], WriteMode::WithResponse)
-        .await?;
-
-    while let Some(msg) = notifications.next().await {
-        println!("got {} bytes from {}", msg.value.len(), msg.characteristic);
-    }
-    Ok(())
+    let level = device.read(service, uuid16(0x2a19)).await;
+    let _ = device.disconnect().await;
+    Ok(level?.first().copied())
 }
 ```
 
@@ -61,7 +56,12 @@ pub async fn listen() -> blekit::Result<()> {
 * **macOS / Linux / Windows / Android / iOS**: automatically uses `btleplug` (`0.13+`).
 * **Browser (`wasm32-unknown-unknown`)**: automatically uses `web-sys` Web Bluetooth API (`--cfg=web_sys_unstable_apis` is configured in `.cargo/config.toml`).
 
-Web consumers building from another workspace must set `--cfg=web_sys_unstable_apis` in that workspace's target rustflags. Start `BleDevice::request` from a user gesture.
+For a Web Bluetooth application, add this to the consuming workspace's `.cargo/config.toml` and start `BleDevice::request` from a user gesture.
+
+```toml
+[target.wasm32-unknown-unknown]
+rustflags = ["--cfg=web_sys_unstable_apis"]
+```
 
 ## Tests
 
@@ -80,8 +80,12 @@ The mock exercises the compiled Wasm bindings without a Bluetooth radio. Browser
   * [x] Native backend (`btleplug 0.13`) + `BleScanner` verified on macOS
   * [x] Web backend (`web-sys` Web Bluetooth) with bounded notification queue and passive disconnect handling
   * [x] Verify `wasm32-unknown-unknown` build target
-* **v0.2**
   * [x] `BleScanner::advertisements()` for continuous native advertisement updates
-  * [ ] `BleDevice::services()` for GATT service/characteristic enumeration
+  * [x] `BleDevice::characteristics()` for characteristic enumeration by service
+* **v0.2**
   * [ ] Connection state helper (`is_connected()`)
   * [ ] Hardware & Chrome browser end-to-end verification
+
+## License
+
+Licensed under either the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE), at your option.

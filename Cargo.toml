@@ -2,6 +2,10 @@
 name = "blekit"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
+repository = "https://github.com/ChyuWei/blekit"
+documentation = "https://docs.rs/blekit"
+readme = "README.md"
 description = "Cross-platform BLE GATT client with a unified API across desktop, mobile (btleplug), and browser (Web Bluetooth)"
 license = "MIT OR Apache-2.0"
 keywords = ["ble", "bluetooth", "gatt", "wasm", "webbluetooth"]
