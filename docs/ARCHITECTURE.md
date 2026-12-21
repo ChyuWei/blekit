@@ -73,7 +73,7 @@ flowchart TD
 * **Context**: Platform handles differ significantly (`btleplug` discovers all characteristics upfront as value structs; Web Bluetooth fetches services and characteristics asynchronously on demand).
 * **Decision**: `subscribe`, `unsubscribe`, `write`, and `read` accept `(service: Uuid, characteristic: Uuid)` directly. Each backend maintains an internal `HashMap<(Uuid, Uuid), PlatformChar>` cache.
 * **Benefits**: Upper layers never hold platform-specific GATT handle types.
-* **Trade-offs**: Devices exposing multiple characteristics with the exact same UUID under a single service are not disambiguated by handle (matching Web Bluetooth's default `getCharacteristic(uuid)` behavior). Service/characteristic enumeration (`device.services()`) can be added separately for exploratory tools without changing the I/O API.
+* **Trade-offs**: Devices exposing multiple characteristics with the exact same UUID under a single service are not disambiguated by handle (matching Web Bluetooth's default `getCharacteristic(uuid)` behavior). `device.services()` lists unique primary service UUIDs in sorted order, including services with no visible characteristics. `device.characteristics()` returns service and characteristic UUIDs with their capabilities. Web Bluetooth restricts discovery to granted services.
 
 ### ADR-4: Separation of Discovery (`BleScanner`) and GATT Interaction (`BleDevice`)
 * **Context**: Listing nearby peripherals and passively inspecting advertisements is essential on desktop/mobile (e.g., multi-device selection, broadcast-only sensors), but unsupported by standard Web Bluetooth.
@@ -141,6 +141,7 @@ stateDiagram-v2
 6. **Passive disconnect & in-flight GATT operations**: When the peripheral drops the link, any in-flight or subsequent GATT I/O operation (`read`, `write`, `subscribe`, `unsubscribe`, or `take_notifications`) returns `Err(BleError::NotConnected)` or `Err(BleError::Backend(_))`, local state transitions to `Disconnected`, caches are invalidated, and `NotificationStream::next()` drains buffered items before returning `None`. Meanwhile, `connect()` remains allowed to establish a fresh connection and `disconnect()` remains best-effort idempotent.
 7. **Reconnection & subscriptions**: Reconnecting via `connect()` **does not automatically restore previous subscriptions**. Because peripheral CCCD state across reconnects varies by device and OS, callers must explicitly re-subscribe and call `take_notifications()` for the new connection.
 8. **`Drop` while `Connected`**: Rust's `Drop` is synchronous and cannot `await` async BLE teardown. On Web, `Drop` synchronously detaches JS listeners and calls `server.disconnect()`; on Native, `Drop` releases Rust handles without guaranteeing an immediate OS-level BLE disconnect. Callers requiring deterministic disconnection must explicitly call `disconnect().await`.
+9. **Connection status**. `is_connected().await` reports whether the handle has an active GATT session. An inactive session returns `Ok(false)` without querying the adapter. A confirmed disconnect resets local state. Other link query errors propagate without discarding a live session. The result is a snapshot.
 
 ### Typical Interaction Flow
 

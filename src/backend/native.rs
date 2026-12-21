@@ -89,17 +89,9 @@ impl PlatformDevice {
     }
 
     pub async fn connect(&mut self) -> Result<()> {
-        if self.session.is_live()
-            && self
-                .peripheral
-                .is_connected()
-                .await
-                .map_err(backend_error)?
-        {
+        if self.is_connected().await? {
             return Ok(());
         }
-
-        self.session.reset();
 
         let mut events = self.adapter.events().await.map_err(backend_error)?;
 
@@ -266,15 +258,25 @@ impl PlatformDevice {
             .await
     }
 
+    pub async fn is_connected(&mut self) -> Result<bool> {
+        self.session
+            .check_link(self.peripheral.is_connected())
+            .await
+    }
+
+    pub async fn services(&mut self) -> Result<Vec<Uuid>> {
+        self.ensure_connected().await?;
+        Ok(self
+            .peripheral
+            .services()
+            .into_iter()
+            .filter(|s| s.primary)
+            .map(|s| s.uuid)
+            .collect())
+    }
+
     async fn ensure_connected(&mut self) -> Result<()> {
-        if !self.session.is_live()
-            || !self
-                .peripheral
-                .is_connected()
-                .await
-                .map_err(backend_error)?
-        {
-            self.session.reset();
+        if !self.is_connected().await? {
             return Err(BleError::NotConnected);
         }
         Ok(())
@@ -302,6 +304,25 @@ pub(crate) async fn finish_scan<T>(
 }
 
 impl Session {
+    async fn check_link(
+        &mut self,
+        probe: impl Future<Output = btleplug::Result<bool>>,
+    ) -> Result<bool> {
+        if self.is_live() {
+            let status = probe.await;
+            // A disconnect event can arrive while the OS query is pending.
+            if self.is_live() {
+                match status {
+                    Ok(true) => return Ok(true),
+                    Ok(false) | Err(btleplug::Error::NotConnected) => {}
+                    Err(err) => return Err(backend_error(err)),
+                }
+            }
+        }
+        self.reset();
+        Ok(false)
+    }
+
     async fn finish_gatt<T>(
         &mut self,
         (service, characteristic): (Uuid, Uuid),
@@ -450,6 +471,54 @@ mod tests {
     use super::*;
     use crate::backend::feed::tests::{connection, item};
     use crate::uuid16;
+
+    #[tokio::test]
+    async fn link_query_distinguishes_backend_failure_from_disconnect() {
+        let (_tx, trigger, reader) = connection();
+        let mut session = Session::default();
+        assert!(
+            !session
+                .check_link(async { panic!("no session") })
+                .await
+                .unwrap()
+        );
+        session.feed = Some(reader.0.clone());
+        session.pending_notifications = Some(reader);
+        assert!(session.check_link(async { Ok(true) }).await.unwrap());
+        assert!(matches!(
+            session
+                .check_link(async { Err(btleplug::Error::PermissionDenied) })
+                .await,
+            Err(BleError::PermissionDenied)
+        ));
+        assert!(session.is_live());
+        assert!(
+            !session
+                .check_link(async {
+                    trigger.send(()).unwrap();
+                    Ok(true)
+                })
+                .await
+                .unwrap()
+        );
+        assert!(session.pending_notifications.is_none());
+        assert!(session.feed.is_none());
+    }
+
+    #[tokio::test]
+    async fn link_loss_drains_pending_notifications() {
+        for status in [Ok(false), Err(btleplug::Error::NotConnected)] {
+            let (tx, _trigger, mut reader) = connection();
+            let mut session = Session {
+                feed: Some(reader.0.clone()),
+                ..Session::default()
+            };
+            tx.unbounded_send(item(7)).unwrap();
+            assert!(!session.check_link(async { status }).await.unwrap());
+            assert_eq!(reader.next().await.unwrap().value, [7]);
+            assert_eq!(reader.next().await, None);
+        }
+    }
 
     #[test]
     fn maps_native_errors_without_parsing_messages() {

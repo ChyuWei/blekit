@@ -29,6 +29,12 @@ pub async fn battery_level() -> blekit::Result<Option<u8>> {
 }
 ```
 
+## Connection state and GATT discovery
+
+After `connect()`, use `device.is_connected().await?` to check the current session. A confirmed disconnect clears cached handles and lets the notification stream drain. A failed status query returns an error. The link may drop after a successful check, so handle errors from each operation.
+
+`device.services().await?` lists unique primary service UUIDs in sorted order. `device.characteristics().await?` lists characteristic UUIDs, their services and supported operations. Web Bluetooth limits both lists to services granted by the user.
+
 ## Native discovery and reconnect
 
 Save `device.id()` on the same host. Use `BleDevice::from_id(&id).await?` to retrieve a handle without scanning, or `BleDevice::connect_by_id(&id, Duration::from_secs(10)).await?` to also connect and discover GATT services. A known ID does not imply that the device is awake. Lookup depends on the OS cache on Apple platforms and Linux, and on a valid Bluetooth address on Windows and Android.
@@ -71,20 +77,39 @@ Run `cargo test --locked --all-targets` for native coverage. The Web Bluetooth m
 cargo test --locked --target wasm32-unknown-unknown --test web --no-run --message-format=json | node tests/web.cjs
 ```
 
-The mock exercises the compiled Wasm bindings without a Bluetooth radio. Browser permissions and physical connections require separate hardware checks.
+The mock exercises the compiled Wasm bindings without a Bluetooth radio.
+
+### Chrome
+
+The browser test runs the Wasm client in a fresh headless Chrome profile. Chrome emulates a Battery Service peripheral. The test selects it through the browser chooser, connects, enumerates services and characteristics, reads a value and disconnects. Set `CHROME_BIN` to the Chrome executable. Tested with Chrome 159 and Node.js 24.
+
+```sh
+npm install --prefix target/chrome-test --ignore-scripts puppeteer-core@26.3.0
+cargo test --locked --target wasm32-unknown-unknown --test chrome --no-run --message-format=json | node tests/chrome.mjs
+```
+
+### Native hardware
+
+Set `BLEKIT_DEVICE_ID` to an available peripheral's platform ID. This opt-in test connects directly, checks connection state, enumerates GATT metadata and disconnects without writing characteristic values.
+
+```sh
+cargo test --locked --test hardware -- --ignored --nocapture
+```
 
 ## Roadmap
 
-* **v0.1 (Current)**
+* **v0.1**
   * [x] Unified GATT API (`BleDevice`, `NotificationStream`, `DeviceFilter`, `WriteMode`, `BleError`)
   * [x] Native backend (`btleplug 0.13`) + `BleScanner` verified on macOS
   * [x] Web backend (`web-sys` Web Bluetooth) with bounded notification queue and passive disconnect handling
   * [x] Verify `wasm32-unknown-unknown` build target
   * [x] `BleScanner::advertisements()` for continuous native advertisement updates
   * [x] `BleDevice::characteristics()` for characteristic enumeration by service
-* **v0.2**
-  * [ ] Connection state helper (`is_connected()`)
-  * [ ] Hardware & Chrome browser end-to-end verification
+* **v0.2.0 (Current)**
+  * [x] Connection state helper (`is_connected()`)
+  * [x] Primary service enumeration (`services()`)
+  * [x] Native GATT lifecycle on physical hardware (macOS)
+  * [x] Chrome Web Bluetooth lifecycle with an emulated peripheral
 
 ## License
 

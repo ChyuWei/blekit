@@ -157,16 +157,34 @@ impl PlatformDevice {
         Ok(())
     }
 
-    pub async fn characteristics(&mut self) -> Result<Vec<CharacteristicInfo>> {
+    pub async fn is_connected(&mut self) -> Result<bool> {
+        let connected = self.is_server_connected();
+        if !connected {
+            self.reset_state();
+        }
+        Ok(connected)
+    }
+
+    async fn primary_services(&mut self) -> Result<js_sys::Array<BluetoothRemoteGattService>> {
         self.ensure_connected()?;
         let server = self.server.as_ref().ok_or(BleError::NotConnected)?;
         let services = JsFuture::from(server.get_primary_services()).await;
         self.ensure_connected()?;
-        let services = services.map_err(map_js_error)?;
+        services.map_err(map_js_error)
+    }
+
+    pub async fn services(&mut self) -> Result<Vec<Uuid>> {
+        self.primary_services()
+            .await?
+            .iter()
+            .map(|s| parse_uuid(s.uuid()))
+            .collect()
+    }
+
+    pub async fn characteristics(&mut self) -> Result<Vec<CharacteristicInfo>> {
         let mut result = vec![];
-        let parse = |s: String| Uuid::parse_str(&s).map_err(|e| BleError::Backend(e.to_string()));
-        for service in services.iter() {
-            let id = parse(service.uuid())?;
+        for service in self.primary_services().await?.iter() {
+            let id = parse_uuid(service.uuid())?;
             let chars = JsFuture::from(service.get_characteristics()).await;
             self.ensure_connected()?;
             let chars = chars.map_err(map_js_error)?;
@@ -174,7 +192,7 @@ impl PlatformDevice {
                 let props = ch.properties();
                 result.push(CharacteristicInfo {
                     service: id,
-                    characteristic: parse(ch.uuid())?,
+                    characteristic: parse_uuid(ch.uuid())?,
                     read: props.read(),
                     write: props.write(),
                     write_without_response: props.write_without_response(),
@@ -452,6 +470,10 @@ fn error_name(err: &JsValue) -> Option<String> {
     js_sys::Reflect::get(err, &JsValue::from_str("name"))
         .ok()?
         .as_string()
+}
+
+fn parse_uuid(s: String) -> Result<Uuid> {
+    Uuid::parse_str(&s).map_err(|e| BleError::Backend(e.to_string()))
 }
 
 fn map_js_error(err: JsValue) -> BleError {

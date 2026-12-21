@@ -120,6 +120,22 @@ impl BleDevice {
         self.inner.connect().await
     }
 
+    /// Check whether this handle has a live GATT session. A confirmed
+    /// disconnect clears cached handles and closes the notification stream.
+    /// Backend query failures are returned as errors.
+    pub async fn is_connected(&mut self) -> Result<bool> {
+        self.inner.is_connected().await
+    }
+
+    /// List accessible primary service UUIDs, sorted and deduplicated.
+    /// Use [`Self::characteristics`] to inspect their capabilities.
+    pub async fn services(&mut self) -> Result<Vec<Uuid>> {
+        let mut services = self.inner.services().await?;
+        services.sort_unstable();
+        services.dedup();
+        Ok(services)
+    }
+
     /// List accessible characteristics and their capabilities without reading values.
     /// Web Bluetooth only exposes services granted to the application.
     pub async fn characteristics(&mut self) -> Result<Vec<CharacteristicInfo>> {

@@ -23,6 +23,8 @@ pub async fn run() -> std::result::Result<(), JsValue> {
     assert!(matches!(request().await, Err(BleError::PermissionDenied)));
     mode("ok");
     let mut dev = request().await.unwrap();
+    assert!(!dev.is_connected().await.unwrap());
+    assert!(matches!(dev.services().await, Err(BleError::NotConnected)));
     assert!(matches!(
         dev.take_notifications(),
         Err(BleError::NotConnected)
@@ -42,6 +44,8 @@ pub async fn run() -> std::result::Result<(), JsValue> {
     }
     mode("ok");
     dev.connect().await.unwrap();
+    assert!(dev.is_connected().await.unwrap());
+    assert_eq!(dev.services().await.unwrap(), [svc, uuid16(3)]);
     let expected = |service| CharacteristicInfo {
         service,
         characteristic: c,
@@ -87,6 +91,7 @@ pub async fn run() -> std::result::Result<(), JsValue> {
         emit(i);
     }
     lose();
+    assert!(!dev.is_connected().await.unwrap());
     assert!(matches!(
         dev.take_notifications(),
         Err(BleError::NotConnected)
@@ -118,6 +123,7 @@ pub async fn run() -> std::result::Result<(), JsValue> {
     emit(201);
     assert!(second.next().now_or_never().is_none());
     dev.disconnect().await.unwrap();
+    assert!(!dev.is_connected().await.unwrap());
     assert_eq!(second.next().await, None);
     dev.connect().await.unwrap();
     let mut last = dev.take_notifications().unwrap();
