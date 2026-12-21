@@ -6,11 +6,20 @@ See [the architecture guide](https://github.com/ChyuWei/blekit/blob/main/docs/AR
 
 ## Getting started
 
-Requires Rust 1.89 or later. Native applications need a Tokio runtime with time enabled.
+Add [blekit from crates.io](https://crates.io/crates/blekit) to your Rust project (Rust 1.89 or later).
 
 ```sh
-cargo add blekit --git https://github.com/ChyuWei/blekit
+cargo add blekit
 ```
+
+Alternatively, add the dependency to your `Cargo.toml`.
+
+```toml
+[dependencies]
+blekit = "0.2"
+```
+
+Native applications need a Tokio runtime with time enabled. For browser builds, follow the [Web Bluetooth setup](#backends).
 
 The following example reads the standard Battery Level characteristic from a device advertising the Battery Service. In a browser, call `battery_level` from a user gesture.
 
