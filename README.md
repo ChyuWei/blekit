@@ -34,6 +34,28 @@ pub async fn run() -> blekit::Result<()> {
 }
 ```
 
+## Native discovery and reconnect
+
+Save `device.id()` on the same host. Use `BleDevice::from_id(&id).await?` to retrieve a handle without scanning, or `BleDevice::connect_by_id(&id, Duration::from_secs(10)).await?` to also connect and discover GATT services. A known ID does not imply that the device is awake. Lookup depends on the OS cache on Apple platforms and Linux, and on a valid Bluetooth address on Windows and Android.
+
+For a sorted snapshot use `BleScanner::scan(filter, duration)`. To process updates as they arrive, use the native stream. A device can produce multiple updates per packet.
+
+```rust
+use blekit::{BleScanner, DeviceFilter};
+
+pub async fn listen() -> blekit::Result<()> {
+    let mut updates = BleScanner::advertisements(DeviceFilter::new()).await?;
+    while let Some(item) = updates.next().await {
+        let device = item?;
+        println!("{} {:?}", device.id, device.rssi);
+        if device.name.is_some() {
+            break;
+        }
+    }
+    updates.stop().await
+}
+```
+
 ## Backends
 
 * **macOS / Linux / Windows / Android / iOS**: automatically uses `btleplug` (`0.13+`).
@@ -59,7 +81,7 @@ The mock exercises the compiled Wasm bindings without a Bluetooth radio. Browser
   * [x] Web backend (`web-sys` Web Bluetooth) with bounded notification queue and passive disconnect handling
   * [x] Verify `wasm32-unknown-unknown` build target
 * **v0.2**
-  * [ ] `BleScanner::advertisements()` for continuous native advertisement updates
+  * [x] `BleScanner::advertisements()` for continuous native advertisement updates
   * [ ] `BleDevice::services()` for GATT service/characteristic enumeration
   * [ ] Connection state helper (`is_connected()`)
   * [ ] Hardware & Chrome browser end-to-end verification

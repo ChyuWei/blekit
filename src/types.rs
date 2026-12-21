@@ -68,3 +68,15 @@ pub struct Notification {
     pub characteristic: Uuid,
     pub value: Vec<u8>,
 }
+
+/// Public GATT metadata. UUIDs can be passed directly to [`crate::BleDevice`] methods.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CharacteristicInfo {
+    pub service: Uuid,
+    pub characteristic: Uuid,
+    pub read: bool,
+    pub write: bool,
+    pub write_without_response: bool,
+    pub notify: bool,
+    pub indicate: bool,
+}

@@ -1,106 +1,21 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use super::feed::{Feed, PlatformNotificationStream};
 use btleplug::api::{
     Central, CentralEvent, Characteristic, Manager as _, Peripheral as _, PeripheralProperties,
-    ScanFilter, ValueNotification, WriteType,
+    ScanFilter, WriteType,
 };
 use btleplug::platform::{Adapter, Manager, Peripheral, PeripheralId};
-use futures::future::BoxFuture;
-use futures::stream::{Stream, StreamExt};
+use futures::StreamExt;
 use uuid::Uuid;
 
 use crate::error::{BleError, Result};
-use crate::types::{DeviceFilter, Notification, WriteMode};
+use crate::types::{CharacteristicInfo, DeviceFilter, WriteMode};
 
 const DEFAULT_SCAN_TIMEOUT: Duration = Duration::from_secs(15);
-
-// Maximum retained burst in btleplug 0.13.7. Bound the snapshot even if
-// the producer is still sending when the caller explicitly disconnects.
-const MAX_DRAIN: usize = 256;
-
-type RawNotificationStream = Pin<Box<dyn Stream<Item = ValueNotification> + Send>>;
-// A stream from btleplug can survive a reconnect. Both the device and the
-// reader can seal it. The short lock protects polling only, never an await.
-struct Feed {
-    live: Option<(RawNotificationStream, BoxFuture<'static, ()>)>,
-    remaining: VecDeque<ValueNotification>,
-    reader: Option<Waker>,
-}
-
-impl Feed {
-    fn new(raw: RawNotificationStream, disconnected: BoxFuture<'static, ()>) -> Self {
-        Self {
-            live: Some((raw, disconnected)),
-            remaining: VecDeque::new(),
-            reader: None,
-        }
-    }
-
-    fn close(&mut self) {
-        if let Some((mut raw, _)) = self.live.take() {
-            // Snapshot only immediately ready items before allowing a reconnect.
-            let mut cx = Context::from_waker(Waker::noop());
-            while self.remaining.len() < MAX_DRAIN {
-                // A Tokio cooperative yield does not mean the queue is empty.
-                let mut next = tokio::task::unconstrained(raw.next());
-                let Poll::Ready(Some(item)) = Pin::new(&mut next).poll(&mut cx) else {
-                    break;
-                };
-                self.remaining.push_back(item);
-            }
-            if let Some(waker) = self.reader.take() {
-                waker.wake();
-            }
-        }
-    }
-
-    fn is_live(&mut self) -> bool {
-        let Some((_, disconnected)) = &mut self.live else {
-            return false;
-        };
-        // A synchronous take_notifications() must not replace a waiting reader's waker.
-        let mut cx = Context::from_waker(self.reader.as_ref().unwrap_or(Waker::noop()));
-        if disconnected.as_mut().poll(&mut cx).is_ready() {
-            self.close();
-            return false;
-        }
-        true
-    }
-
-    fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<ValueNotification>> {
-        self.reader = Some(cx.waker().clone());
-        if !self.is_live() {
-            self.reader = None;
-            return Poll::Ready(self.remaining.pop_front());
-        }
-        let result = self.live.as_mut().unwrap().0.as_mut().poll_next(cx);
-        if result.is_ready() {
-            self.reader = None;
-        }
-        if matches!(result, Poll::Ready(None)) {
-            self.live = None;
-        }
-        result
-    }
-}
-
-pub(crate) struct PlatformNotificationStream(Arc<Mutex<Feed>>);
-
-impl PlatformNotificationStream {
-    pub async fn next(&mut self) -> Option<Notification> {
-        let item = std::future::poll_fn(|cx| self.0.lock().unwrap().poll_next(cx)).await?;
-        Some(Notification {
-            service: item.service_uuid,
-            characteristic: item.uuid,
-            value: item.value,
-        })
-    }
-}
 
 pub(crate) struct PlatformDevice {
     adapter: Adapter,
@@ -137,43 +52,32 @@ impl PlatformDevice {
         }
     }
 
+    pub async fn from_id(id: &str) -> Result<Self> {
+        let (adapter, peripheral) = super::known::retrieve(id).await?;
+        let name = peripheral
+            .properties()
+            .await
+            .map_err(backend_error)?
+            .and_then(|p| p.local_name);
+        let id = peripheral.id();
+        Ok(Self::from_peripheral(adapter, peripheral, id, name))
+    }
+
     pub async fn request(filter: DeviceFilter) -> Result<Self> {
         Self::request_with_timeout(filter, DEFAULT_SCAN_TIMEOUT).await
     }
 
     pub async fn request_with_timeout(filter: DeviceFilter, timeout: Duration) -> Result<Self> {
-        let adapter = acquire_adapter().await?;
-        let mut events = adapter.events().await.map_err(backend_error)?;
-
-        let scan = Scan::start(&adapter, &filter).await?;
-
-        let scan_future = async {
-            while let Some(event) = events.next().await {
-                let id = match event {
-                    CentralEvent::DeviceDiscovered(id) | CentralEvent::DeviceUpdated(id) => id,
-                    _ => continue,
-                };
-
-                let Ok(peripheral) = adapter.peripheral(&id).await else {
-                    continue;
-                };
-                let Ok(Some(props)) = peripheral.properties().await else {
-                    continue;
-                };
-
-                if matches_filter(&props, &filter) {
-                    return Ok(Self::from_peripheral(
-                        adapter.clone(),
-                        peripheral,
-                        id,
-                        props.local_name,
-                    ));
-                }
-            }
-            Err(BleError::DeviceNotFound)
+        let crate::scanner::AdvertisementStream { scan, mut updates } =
+            crate::BleScanner::advertisements(filter).await?;
+        let search = async {
+            updates
+                .next()
+                .await
+                .ok_or(BleError::DeviceNotFound)?
+                .map(crate::ScannedDevice::into_platform)
         };
-
-        request_during_scan(timeout, scan_future, scan.stop()).await
+        request_during_scan(timeout, search, scan.stop()).await
     }
 
     pub fn id(&self) -> String {
@@ -200,19 +104,19 @@ impl PlatformDevice {
         let mut events = self.adapter.events().await.map_err(backend_error)?;
 
         if let Err(e) = self.peripheral.connect().await {
-            return Err(BleError::Backend(e.to_string()));
+            return Err(backend_error(e));
         }
 
         if let Err(e) = self.peripheral.discover_services().await {
             let _ = self.peripheral.disconnect().await;
-            return Err(BleError::Backend(e.to_string()));
+            return Err(backend_error(e));
         }
 
         let stream = match self.peripheral.notifications().await {
             Ok(s) => s,
             Err(e) => {
                 let _ = self.peripheral.disconnect().await;
-                return Err(BleError::Backend(e.to_string()));
+                return Err(backend_error(e));
             }
         };
 
@@ -238,6 +142,27 @@ impl PlatformDevice {
         self.session.pending_notifications = Some(PlatformNotificationStream(feed.clone()));
         self.session.feed = Some(feed);
         Ok(())
+    }
+
+    pub async fn characteristics(&mut self) -> Result<Vec<CharacteristicInfo>> {
+        use btleplug::api::CharPropFlags as Flags;
+        self.ensure_connected().await?;
+        let mut result: Vec<_> = self
+            .session
+            .characteristics
+            .values()
+            .map(|ch| CharacteristicInfo {
+                service: ch.service_uuid,
+                characteristic: ch.uuid,
+                read: ch.properties.contains(Flags::READ),
+                write: ch.properties.contains(Flags::WRITE),
+                write_without_response: ch.properties.contains(Flags::WRITE_WITHOUT_RESPONSE),
+                notify: ch.properties.contains(Flags::NOTIFY),
+                indicate: ch.properties.contains(Flags::INDICATE),
+            })
+            .collect();
+        result.sort_by_key(|info| (info.service, info.characteristic));
+        Ok(result)
     }
 
     pub fn take_notifications(&mut self) -> Result<PlatformNotificationStream> {
@@ -271,7 +196,11 @@ impl PlatformDevice {
         }
         let result = self.peripheral.subscribe(ch).await;
         self.session
-            .finish_gatt(result, self.peripheral.is_connected())
+            .finish_gatt(
+                (service, characteristic),
+                result,
+                self.peripheral.is_connected(),
+            )
             .await?;
         self.session.subscriptions.insert((service, characteristic));
         Ok(())
@@ -289,7 +218,11 @@ impl PlatformDevice {
         let ch = self.session.lookup_char(service, characteristic)?;
         let result = self.peripheral.unsubscribe(ch).await;
         self.session
-            .finish_gatt(result, self.peripheral.is_connected())
+            .finish_gatt(
+                (service, characteristic),
+                result,
+                self.peripheral.is_connected(),
+            )
             .await?;
         self.session
             .subscriptions
@@ -312,7 +245,11 @@ impl PlatformDevice {
         };
         let result = self.peripheral.write(ch, data, write_type).await;
         self.session
-            .finish_gatt(result, self.peripheral.is_connected())
+            .finish_gatt(
+                (service, characteristic),
+                result,
+                self.peripheral.is_connected(),
+            )
             .await
     }
 
@@ -321,7 +258,11 @@ impl PlatformDevice {
         let ch = self.session.lookup_char(service, characteristic)?;
         let result = self.peripheral.read(ch).await;
         self.session
-            .finish_gatt(result, self.peripheral.is_connected())
+            .finish_gatt(
+                (service, characteristic),
+                result,
+                self.peripheral.is_connected(),
+            )
             .await
     }
 
@@ -348,6 +289,13 @@ async fn request_during_scan<T>(
     let result = tokio::time::timeout(timeout, search)
         .await
         .unwrap_or(Err(BleError::DeviceNotFound));
+    finish_scan(result, stop).await
+}
+
+pub(crate) async fn finish_scan<T>(
+    result: Result<T>,
+    stop: impl Future<Output = Result<()>>,
+) -> Result<T> {
     // Some adapters already stopped scanning. Cleanup must not replace the search outcome.
     let _ = stop.await;
     result
@@ -356,6 +304,7 @@ async fn request_during_scan<T>(
 impl Session {
     async fn finish_gatt<T>(
         &mut self,
+        (service, characteristic): (Uuid, Uuid),
         result: btleplug::Result<T>,
         connected: impl Future<Output = btleplug::Result<bool>>,
     ) -> Result<T> {
@@ -368,6 +317,12 @@ impl Session {
                 {
                     self.reset();
                     return Err(BleError::NotConnected);
+                }
+                if matches!(err, btleplug::Error::NoSuchCharacteristic) {
+                    return Err(BleError::CharacteristicNotFound {
+                        service,
+                        characteristic,
+                    });
                 }
                 Err(backend_error(err))
             }
@@ -399,8 +354,18 @@ impl Session {
     }
 }
 
-fn backend_error(e: btleplug::Error) -> BleError {
-    BleError::Backend(e.to_string())
+pub(crate) fn backend_error(e: btleplug::Error) -> BleError {
+    use btleplug::Error;
+    match e {
+        Error::PermissionDenied => BleError::PermissionDenied,
+        Error::DeviceNotFound => BleError::DeviceNotFound,
+        Error::NotConnected => BleError::NotConnected,
+        Error::NoAdapterAvailable => BleError::NoAdapter,
+        Error::TimedOut(_) => BleError::Timeout,
+        Error::NotSupported(_) => BleError::Unsupported("native BLE operation"),
+        Error::InvalidBDAddr(_) => BleError::InvalidDeviceId,
+        other => BleError::Backend(other.to_string()),
+    }
 }
 
 // Both discovery paths own their scan until stop_scan completes. Cancellation
@@ -421,7 +386,11 @@ impl Scan {
     }
 
     pub(crate) async fn stop(mut self) -> Result<()> {
-        let result = self.0.as_ref().unwrap().stop_scan().await;
+        // Keep the adapter in the guard so Drop can retry if this await is cancelled.
+        let Some(adapter) = self.0.as_ref() else {
+            return Ok(());
+        };
+        let result = adapter.stop_scan().await;
         self.0 = None;
         result.map_err(backend_error)
     }
@@ -479,37 +448,55 @@ pub(crate) fn matches_filter(props: &PeripheralProperties, filter: &DeviceFilter
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::feed::tests::{connection, item};
     use crate::uuid16;
-    use futures::{
-        FutureExt,
-        channel::{mpsc, oneshot},
-        stream,
-    };
 
-    fn item(n: u8) -> ValueNotification {
-        ValueNotification {
-            service_uuid: uuid16(n.into()),
-            uuid: uuid16(42),
-            value: vec![n],
-        }
+    #[test]
+    fn maps_native_errors_without_parsing_messages() {
+        use btleplug::Error;
+        assert!(matches!(
+            backend_error(Error::TimedOut(Duration::ZERO)),
+            BleError::Timeout
+        ));
+        assert!(matches!(
+            backend_error(Error::PermissionDenied),
+            BleError::PermissionDenied
+        ));
+        assert!(matches!(
+            backend_error(Error::NoAdapterAvailable),
+            BleError::NoAdapter
+        ));
+        assert!(matches!(
+            backend_error(Error::DeviceNotFound),
+            BleError::DeviceNotFound
+        ));
+        assert!(matches!(
+            backend_error(Error::NotConnected),
+            BleError::NotConnected
+        ));
+        assert!(matches!(
+            backend_error(Error::NotSupported(String::new())),
+            BleError::Unsupported(_)
+        ));
     }
 
-    fn connection() -> (
-        mpsc::UnboundedSender<ValueNotification>,
-        oneshot::Sender<()>,
-        PlatformNotificationStream,
-    ) {
-        let (tx, rx) = mpsc::unbounded();
-        let (trigger, disconnected) = oneshot::channel();
-        let feed = Feed::new(
-            rx.boxed(),
-            Box::pin(async move { disconnected.await.unwrap() }),
-        );
-        (
-            tx,
-            trigger,
-            PlatformNotificationStream(Arc::new(Mutex::new(feed))),
-        )
+    #[tokio::test]
+    async fn invalid_id_fails_before_opening_adapter() {
+        assert!(matches!(
+            crate::BleDevice::from_id("").await,
+            Err(BleError::InvalidDeviceId)
+        ));
+    }
+
+    #[tokio::test]
+    async fn snapshot_survives_failed_cleanup() {
+        let result = finish_scan(Ok(vec![1, 2]), async { Err(BleError::NoAdapter) }).await;
+        assert_eq!(result.unwrap(), vec![1, 2]);
+        let result = finish_scan::<()>(Err(BleError::PermissionDenied), async {
+            Err(BleError::NoAdapter)
+        })
+        .await;
+        assert!(matches!(result, Err(BleError::PermissionDenied)));
     }
 
     #[tokio::test]
@@ -561,15 +548,27 @@ mod tests {
                 descriptors: Default::default(),
             },
         );
+        let missing = session
+            .finish_gatt::<()>(key, Err(btleplug::Error::NoSuchCharacteristic), async {
+                Ok(true)
+            })
+            .await;
+        assert!(
+            matches!(missing,Err(BleError::CharacteristicNotFound{service,characteristic}) if (service,characteristic)==key)
+        );
         let failure = || Err::<(), _>(btleplug::Error::UnexpectedCallback);
-        let result = session.finish_gatt(failure(), async { Ok(true) }).await;
+        let result = session
+            .finish_gatt(key, failure(), async { Ok(true) })
+            .await;
         assert!(matches!(result, Err(BleError::Backend(_))));
         assert!(session.is_live());
         assert!(session.subscriptions.contains(&key));
         assert!(session.characteristics.contains_key(&key));
 
         tx.unbounded_send(item(1)).unwrap();
-        let result = session.finish_gatt(failure(), async { Ok(false) }).await;
+        let result = session
+            .finish_gatt(key, failure(), async { Ok(false) })
+            .await;
         assert!(matches!(result, Err(BleError::NotConnected)));
         assert!(session.feed.is_none());
         assert!(session.subscriptions.is_empty());
@@ -588,75 +587,15 @@ mod tests {
         };
         trigger.send(()).unwrap();
         let result = session
-            .finish_gatt::<()>(Err(btleplug::Error::UnexpectedCallback), async { Ok(true) })
+            .finish_gatt::<()>(
+                (uuid16(1), uuid16(42)),
+                Err(btleplug::Error::UnexpectedCallback),
+                async { Ok(true) },
+            )
             .await;
         assert!(matches!(result, Err(BleError::NotConnected)));
         assert!(session.pending_notifications.is_none());
         assert!(session.feed.is_none());
-    }
-
-    #[tokio::test]
-    async fn passive_disconnect_drains_then_permanently_detaches() {
-        let (tx, trigger, mut reader) = connection();
-        tx.unbounded_send(item(1)).unwrap();
-        tx.unbounded_send(item(2)).unwrap();
-        trigger.send(()).unwrap();
-        for n in [1, 2] {
-            let notification = reader.next().await.unwrap();
-            assert_eq!(notification.service, uuid16(n));
-            assert_eq!(notification.characteristic, uuid16(42));
-        }
-        assert!(tx.unbounded_send(item(3)).is_err());
-        assert_eq!(reader.next().await, None);
-        assert_eq!(reader.next().await, None);
-    }
-
-    #[tokio::test]
-    async fn explicit_close_seals_unpolled_reader_before_reconnect() {
-        let (tx, _trigger, mut old) = connection();
-        tx.unbounded_send(item(1)).unwrap();
-        old.0.lock().unwrap().close();
-        let (new_tx, _other_trigger, mut new) = connection();
-        new_tx.unbounded_send(item(2)).unwrap();
-        assert!(tx.unbounded_send(item(2)).is_err());
-        assert_eq!(old.next().await.unwrap().value, [1]);
-        assert_eq!(old.next().await, None);
-        assert_eq!(new.next().await.unwrap().value, [2]);
-    }
-
-    #[tokio::test]
-    async fn cancellation_does_not_consume_the_next_item() {
-        let (tx, _trigger, mut reader) = connection();
-        assert!(reader.next().now_or_never().is_none());
-        tx.unbounded_send(item(9)).unwrap();
-        assert_eq!(reader.next().await.unwrap().value, [9]);
-    }
-
-    #[tokio::test]
-    async fn disconnect_wakes_idle_reader_even_with_open_producer() {
-        let (_tx, trigger, mut reader) = connection();
-        let shared = reader.0.clone();
-        let task = tokio::spawn(async move { reader.next().await });
-        tokio::task::yield_now().await;
-        assert!(shared.lock().unwrap().is_live());
-        trigger.send(()).unwrap();
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(1), task)
-                .await
-                .unwrap()
-                .unwrap(),
-            None
-        );
-    }
-
-    #[test]
-    fn closure_is_bounded_even_for_continuously_ready_input() {
-        let mut feed = Feed::new(
-            stream::repeat(item(1)).boxed(),
-            Box::pin(std::future::pending()),
-        );
-        feed.close();
-        assert_eq!(feed.remaining.len(), MAX_DRAIN);
     }
 
     #[test]

@@ -1,15 +1,22 @@
+use std::fmt;
 use uuid::Uuid;
 
 use crate::backend::{PlatformDevice, PlatformNotificationStream};
 use crate::error::Result;
-use crate::types::{DeviceFilter, Notification, WriteMode};
+use crate::types::{CharacteristicInfo, DeviceFilter, Notification, WriteMode};
 
 /// Independent stream of GATT notifications decoupled from [`BleDevice`].
 ///
 /// Allows awaiting incoming notifications concurrently while issuing serialized
-/// GATT operations (e.g., `write`, `read`, `subscribe`) on [`BleDevice`].
+/// GATT operations such as [`BleDevice::write`] and [`BleDevice::read`].
 pub struct NotificationStream {
     inner: PlatformNotificationStream,
+}
+
+impl fmt::Debug for NotificationStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NotificationStream").finish_non_exhaustive()
+    }
 }
 
 impl NotificationStream {
@@ -26,6 +33,15 @@ impl NotificationStream {
 /// Web Bluetooth on `wasm32`) behind a single unified API.
 pub struct BleDevice {
     inner: PlatformDevice,
+}
+
+impl fmt::Debug for BleDevice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BleDevice")
+            .field("id", &self.id())
+            .field("name", &self.name())
+            .finish_non_exhaustive()
+    }
 }
 
 impl BleDevice {
@@ -54,6 +70,38 @@ impl BleDevice {
         Ok(Self { inner })
     }
 
+    /// Retrieve a device using a previous [`Self::id`] on this platform,
+    /// without scanning or connecting. A known device may be out of range.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn from_id(id: &str) -> Result<Self> {
+        PlatformDevice::from_id(id).await.map(Self::from_platform)
+    }
+
+    /// Retrieve and connect without scanning. The deadline covers lookup,
+    /// connection and GATT discovery. Requires a Tokio runtime with time enabled.
+    /// An expired deadline returns [`crate::BleError::Timeout`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn connect_by_id(id: &str, timeout: std::time::Duration) -> Result<Self> {
+        use tokio::time::{Instant, timeout_at};
+        // Check before constructing the timer, which also needs a runtime.
+        let runtime = tokio::runtime::Handle::try_current()
+            .map_err(|_| crate::BleError::Unsupported("connect_by_id requires a Tokio runtime"))?;
+        let deadline = Instant::now() + timeout;
+        let mut device = timeout_at(deadline, Self::from_id(id))
+            .await
+            .map_err(|_| crate::BleError::Timeout)??;
+        match timeout_at(deadline, device.connect()).await {
+            Ok(result) => result.map(|()| device),
+            Err(_) => {
+                // The link may already be up if discovery timed out.
+                runtime.spawn(async move {
+                    let _ = device.disconnect().await;
+                });
+                Err(crate::BleError::Timeout)
+            }
+        }
+    }
+
     /// Return the platform-specific device identifier.
     pub fn id(&self) -> String {
         self.inner.id()
@@ -66,15 +114,21 @@ impl BleDevice {
 
     /// Connect to the device's GATT server and prepare characteristics for I/O.
     ///
-    /// Calling `connect()` while already connected is an idempotent no-op.
+    /// Calling [`Self::connect`] while already connected is an idempotent no-op.
     /// Reconnecting after a disconnect does not automatically restore previous subscriptions.
     pub async fn connect(&mut self) -> Result<()> {
         self.inner.connect().await
     }
 
+    /// List accessible characteristics and their capabilities without reading values.
+    /// Web Bluetooth only exposes services granted to the application.
+    pub async fn characteristics(&mut self) -> Result<Vec<CharacteristicInfo>> {
+        self.inner.characteristics().await
+    }
+
     /// Take the independent [`NotificationStream`] for the active connection.
     ///
-    /// Can be called once per connection after [`connect`](Self::connect).
+    /// Can be called once per connection after [`Self::connect`].
     pub fn take_notifications(&mut self) -> Result<NotificationStream> {
         let inner = self.inner.take_notifications()?;
         Ok(NotificationStream { inner })
@@ -112,5 +166,19 @@ impl BleDevice {
     /// Read raw bytes from the given `(service, characteristic)` UUID pair.
     pub async fn read(&mut self, service: Uuid, characteristic: Uuid) -> Result<Vec<u8>> {
         self.inner.read(service, characteristic).await
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connect_by_id_without_runtime_returns_error_before_creating_timer() {
+        let result = futures::executor::block_on(BleDevice::connect_by_id(
+            "",
+            std::time::Duration::from_secs(1),
+        ));
+        assert!(matches!(result, Err(crate::BleError::Unsupported(_))));
     }
 }

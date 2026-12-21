@@ -80,9 +80,10 @@ flowchart TD
 * **Decision**: Separate responsibilities cleanly across three entry points:
   1. **`BleScanner`** (`#[cfg(not(target_arch = "wasm32"))]`):
      * **Snapshot discovery (`BleScanner::scan`, implemented in v0.1)**: Scans for a fixed duration and returns a deduplicated `Vec<ScannedDevice>` with advertisement metadata (RSSI, advertised services, manufacturer/service data).
-     * **Continuous advertisement stream (`BleScanner::advertisements`, planned for v0.2)**: Streams live advertisement updates for broadcast-only sensors without establishing a GATT connection.
+     * **Continuous advertisement stream (`BleScanner::advertisements`)**: Streams live advertisement updates for broadcast-only sensors without establishing a GATT connection. Each update combines the event payload with cached properties. Repeated IDs and multiple events per advertisement are expected.
   2. **`BleDevice::request(filter)`**: Cross-platform convenience entry point to acquire a single matching device.
   3. **`BleDevice`**: Owns the GATT connection lifecycle and characteristic I/O.
+  * Native `BleDevice::from_id` resolves a previously saved platform ID without scanning. `connect_by_id` shares one deadline across lookup, connection and GATT discovery. On connection timeout it schedules best-effort disconnect.
   * On native targets, `BleDevice::request()` and `BleScanner::scan()` share the same underlying adapter acquisition and filter-matching logic inside `backend::native`.
 * **Benefits**: Platform capability boundaries are enforced at compile time—no cross-platform `BleDevice` GATT method is stubbed out with `Unsupported` on Web, while native callers retain full scanning capabilities.
 
@@ -212,7 +213,9 @@ blekit/
 | Variant | Meaning | Platform Notes |
 | :--- | :--- | :--- |
 | `NoAdapter` | No Bluetooth adapter available | Native: empty `adapters()` list |
-| `DeviceNotFound` | No matching device discovered | Native: scan timed out |
+| `DeviceNotFound` | No matching device discovered | Native: scan timed out or known device missing |
+| `InvalidDeviceId` | Malformed platform identifier | Native ID lookup |
+| `Timeout` | Operation exceeded its deadline | Native direct connection, backend timeout or Web TimeoutError |
 | `PermissionDenied` | User cancelled or permission denied | Web: `NotFoundError` / user cancelled chooser |
 | `NotConnected` | GATT call made while `Disconnected` | Returned before issuing backend I/O or on detected disconnect |
 | `NotificationsAlreadyTaken` | `take_notifications()` called more than once per connection | Only one `NotificationStream` per `connect()` cycle |
@@ -221,6 +224,6 @@ blekit/
 | `Backend(String)` | Underlying backend error | Catch-all for platform errors (including dropped-link I/O failures) |
 
 ### Resource Cleanup Guarantees
-* **Native**: `request_with_timeout` and `BleScanner::scan` always invoke `adapter.stop_scan()` on exit (success, error, or timeout) to prevent leaving the radio stuck in scan mode.
+* **Native**: `request_with_timeout` and `BleScanner::scan` always invoke `adapter.stop_scan()` on exit (success, error, or timeout) and preserve the original result if cleanup fails. Explicit `AdvertisementStream::stop()` reports cleanup failures. Dropping the stream schedules best-effort cleanup on the current Tokio runtime.
 * **Web**: Event listener closures (`characteristicvaluechanged` and `gattserverdisconnected`) are owned inside `PlatformDevice` instead of `.forget()`-ing them, and are explicitly removed and dropped on `unsubscribe()`, `disconnect()`, and `Drop`.
 * **Idempotent Subscriptions**: Repeated `subscribe(service, char)` calls on an already-subscribed characteristic are a no-op, preventing duplicate callbacks.

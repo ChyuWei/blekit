@@ -25,6 +25,8 @@ const writes = [];
 const uuid = i => "0000000" + i + "-0000-1000-8000-00805f9b34fb";
 
 global.BluetoothRemoteGATTCharacteristic = class extends EventTarget {
+  uuid = uuid(2);
+  properties = { read: true, write: false, writeWithoutResponse: true, notify: true, indicate: false };
   async startNotifications() {
     if (state === "pending") return new Promise(() => {});
     starts++;
@@ -37,6 +39,8 @@ global.BluetoothRemoteGATTCharacteristic = class extends EventTarget {
     return this;
   }
   async readValue() {
+    if (state === "timeout") throw new DOMException("expired", "TimeoutError");
+    if (state === "unsupported") throw new DOMException("unsupported", "NotSupportedError");
     return new DataView(Uint8Array.of(0, 10, 20, 0).buffer, 1, 2);
   }
   async writeValueWithResponse(bytes) { writes.push(["with", ...bytes]); }
@@ -44,6 +48,14 @@ global.BluetoothRemoteGATTCharacteristic = class extends EventTarget {
 };
 const ch = new BluetoothRemoteGATTCharacteristic();
 global.BluetoothRemoteGATTService = class {
+  constructor(id = uuid(1)) { this.uuid = id; }
+  async getCharacteristics() {
+    if (this.uuid === uuid(1) && state.startsWith("lose-chars")) {
+      lose();
+      if (state === "lose-chars-error") throw new DOMException("lost", "NetworkError");
+    }
+    return [ch];
+  }
   async getCharacteristic(id) {
     if (id !== uuid(2)) throw new DOMException("absent", "NotFoundError");
     return ch;
@@ -59,6 +71,13 @@ global.BluetoothRemoteGATTServer = class {
   disconnect() {
     this.connected = false;
     dev.dispatchEvent(new Event("gattserverdisconnected"));
+  }
+  async getPrimaryServices() {
+    if (state === "lose-services") {
+      lose();
+      return [];
+    }
+    return [new BluetoothRemoteGATTService(uuid(3)), new BluetoothRemoteGATTService()];
   }
   async getPrimaryService(id) {
     assert.equal(id, uuid(1));

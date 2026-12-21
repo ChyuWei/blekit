@@ -29,8 +29,32 @@ pub async fn run() -> std::result::Result<(), JsValue> {
     ));
     mode("pending");
     assert!(dev.connect().now_or_never().is_none());
+    for scenario in ["lose-services", "lose-chars", "lose-chars-error"] {
+        mode("ok");
+        dev.connect().await.unwrap();
+        let mut notifications = dev.take_notifications().unwrap();
+        mode(scenario);
+        assert!(matches!(
+            dev.characteristics().await,
+            Err(BleError::NotConnected)
+        ));
+        assert_eq!(notifications.next().await, None);
+    }
     mode("ok");
     dev.connect().await.unwrap();
+    let expected = |service| CharacteristicInfo {
+        service,
+        characteristic: c,
+        read: true,
+        write: false,
+        write_without_response: true,
+        notify: true,
+        indicate: false,
+    };
+    assert_eq!(
+        dev.characteristics().await.unwrap(),
+        [expected(svc), expected(uuid16(3))]
+    );
     let mut rx = dev.take_notifications().unwrap();
     dev.connect().await.unwrap();
     assert!(matches!(
@@ -41,6 +65,14 @@ pub async fn run() -> std::result::Result<(), JsValue> {
         dev.read(svc, uuid16(3)).await,
         Err(BleError::CharacteristicNotFound { .. })
     ));
+    mode("timeout");
+    assert!(matches!(dev.read(svc, c).await, Err(BleError::Timeout)));
+    mode("unsupported");
+    assert!(matches!(
+        dev.read(svc, c).await,
+        Err(BleError::Unsupported(_))
+    ));
+    mode("ok");
     assert_eq!(dev.read(svc, c).await.unwrap(), vec![10, 20]);
     mode("pending");
     assert!(dev.subscribe(svc, c).now_or_never().is_none());

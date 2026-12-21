@@ -1,12 +1,19 @@
 use uuid::Uuid;
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum BleError {
     #[error("no Bluetooth adapter available")]
     NoAdapter,
 
     #[error("no matching BLE device found")]
     DeviceNotFound,
+
+    #[error("invalid platform BLE device identifier")]
+    InvalidDeviceId,
+
+    #[error("Bluetooth operation timed out")]
+    Timeout,
 
     #[error("BLE device is not connected")]
     NotConnected,

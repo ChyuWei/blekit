@@ -16,7 +16,7 @@ use web_sys::{
 };
 
 use crate::error::{BleError, Result};
-use crate::types::{DeviceFilter, Notification, WriteMode};
+use crate::types::{CharacteristicInfo, DeviceFilter, Notification, WriteMode};
 
 /// Bounded notification queue capacity matching native bounded-queue semantics.
 const NOTIFICATION_BUFFER_CAPACITY: usize = 128;
@@ -155,6 +155,36 @@ impl PlatformDevice {
         self.tx = Some(tx);
         self.pending_rx = Some(rx);
         Ok(())
+    }
+
+    pub async fn characteristics(&mut self) -> Result<Vec<CharacteristicInfo>> {
+        self.ensure_connected()?;
+        let server = self.server.as_ref().ok_or(BleError::NotConnected)?;
+        let services = JsFuture::from(server.get_primary_services()).await;
+        self.ensure_connected()?;
+        let services = services.map_err(map_js_error)?;
+        let mut result = vec![];
+        let parse = |s: String| Uuid::parse_str(&s).map_err(|e| BleError::Backend(e.to_string()));
+        for service in services.iter() {
+            let id = parse(service.uuid())?;
+            let chars = JsFuture::from(service.get_characteristics()).await;
+            self.ensure_connected()?;
+            let chars = chars.map_err(map_js_error)?;
+            for ch in chars.iter() {
+                let props = ch.properties();
+                result.push(CharacteristicInfo {
+                    service: id,
+                    characteristic: parse(ch.uuid())?,
+                    read: props.read(),
+                    write: props.write(),
+                    write_without_response: props.write_without_response(),
+                    notify: props.notify(),
+                    indicate: props.indicate(),
+                });
+            }
+        }
+        result.sort_by_key(|info| (info.service, info.characteristic));
+        Ok(result)
     }
 
     pub fn take_notifications(&mut self) -> Result<PlatformNotificationStream> {
@@ -434,12 +464,10 @@ fn map_js_error(err: JsValue) -> BleError {
         })
         .unwrap_or_else(|| format!("{err:?}"));
 
-    if matches!(
-        error_name(&err).as_deref(),
-        Some("SecurityError" | "NotAllowedError")
-    ) {
-        BleError::PermissionDenied
-    } else {
-        BleError::Backend(msg)
+    match error_name(&err).as_deref() {
+        Some("SecurityError" | "NotAllowedError") => BleError::PermissionDenied,
+        Some("TimeoutError") => BleError::Timeout,
+        Some("NotSupportedError") => BleError::Unsupported("Web Bluetooth operation"),
+        _ => BleError::Backend(msg),
     }
 }
