@@ -1,0 +1,38 @@
+[package]
+name = "blekit"
+version = "0.1.0"
+edition = "2024"
+description = "Cross-platform BLE GATT client with a unified API across desktop, mobile (btleplug), and browser (Web Bluetooth)"
+license = "MIT OR Apache-2.0"
+keywords = ["ble", "bluetooth", "gatt", "wasm", "webbluetooth"]
+categories = ["hardware-support", "wasm"]
+
+[dependencies]
+futures = "0.3"
+thiserror = "2"
+uuid = "1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+btleplug = "0.13.7"
+tokio = { version = "1", features = ["rt", "time"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3.107", features = [
+    "Bluetooth",
+    "BluetoothDevice",
+    "BluetoothLeScanFilterInit",
+    "BluetoothRemoteGattCharacteristic",
+    "BluetoothRemoteGattServer",
+    "BluetoothRemoteGattService",
+    "Event",
+    "EventTarget",
+    "Navigator",
+    "RequestDeviceOptions",
+    "Window",
+] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
